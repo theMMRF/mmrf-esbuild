@@ -332,7 +332,6 @@ class GraphIndexBuilder:
         self.popular_nodes = {}
         self.cases = None
         self.projects: Iterable[Node] | None = None
-        self._project_resource_paths: dict[str, str] | None = None
         self.relevant_nodes: dict[Node, set[Node]] = None
         self.annotations = None
         self.annotation_entities: dict[Node, dict[uuid.UUID, dict]] = None
@@ -658,11 +657,16 @@ class GraphIndexBuilder:
         _restructure_follow_up_data(case)
 
         # Get the case's project
+        resource_path = _project_resource_path(
+            case["project"]["program"]["name"], case["project"]["code"]
+        )
         self._patch_project(case["project"])
-        case["auth_resource_path"] = self._auth_resource_path(node)
+        case["auth_resource_path"] = resource_path
 
         # Denormalize the cases files
         returned_files = self._get_case_file_docs(node, ptree, files)
+        for file_doc in returned_files:
+            file_doc["auth_resource_path"] = resource_path
 
         # Add files to cases
         # Do not add cases, annotations and associated entities to case.files
@@ -841,19 +845,6 @@ class GraphIndexBuilder:
 
         return project_doc
 
-    def _auth_resource_path(self, node: Node) -> str:
-        """The Arborist resource of the node's project (see _project_resource_path)."""
-        if self._project_resource_paths is None:
-            self._cache_projects()
-            self._project_resource_paths = {}
-            for project in self.projects:
-                program = next(self._neighbors_labeled(project, "program"))
-                project_id = f"{program.name}-{project.code}"
-                self._project_resource_paths[project_id] = _project_resource_path(
-                    program.name, project.code
-                )
-        return self._project_resource_paths[node.project_id]
-
     ###################################################################
     #                       File denormalization
     ###################################################################
@@ -884,7 +875,6 @@ class GraphIndexBuilder:
         self._add_annotations(node, relevant, doc)
         self._add_acl(node, doc)
         self._add_file_data_format(node, doc)
-        doc["auth_resource_path"] = self._auth_resource_path(node)
 
         return doc
 
@@ -1683,7 +1673,9 @@ class GraphIndexBuilder:
                 project = projects.get(annotation.project_id)
                 if project:
                     doc["project"] = {
-                        key: val for key, val in project.items() if key not in ["summary"]
+                        key: val
+                        for key, val in project.items()
+                        if key not in ["summary", "auth_resource_path"]
                     }
 
                 # Handle case info

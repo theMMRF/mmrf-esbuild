@@ -35,8 +35,5 @@ def test_default_index_client_reads_with_the_configured_credentials(monkeypatch)
     response.json.return_value = {"did": "dg.TEST/1", "rev": "r", "size": 1, "hashes": {}}
     with mock.patch("indexclient.client.requests") as requests:
         requests.get.return_value = response
-        requests.post.return_value = mock.Mock(status_code=200, json=lambda: [])
         index_client.get("dg.TEST/1")
-        index_client.bulk_request(["dg.TEST/1"])
     assert requests.get.call_args.kwargs["auth"] == ("svc", "secret")
-    assert requests.post.call_args.kwargs["auth"] == ("svc", "secret")

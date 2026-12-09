@@ -367,15 +367,22 @@ def test__denormalize_annotations__annotated_workflow_without_linked_case() -> N
     assert result_doc["project"] is None
 
 
-def test__auth_resource_path__uses_the_project_arborist_path() -> None:
-    program = mock.Mock()
-    program.name = "MMRF"
-    projects = [mock.Mock(code="Impact-Study"), mock.Mock(code="COMMPASS")]
-    index_builder = DummyIndexBuilder(mock.MagicMock(), mock.MagicMock(), projects=projects)
-    index_builder._neighbors_labeled = mock.Mock(side_effect=lambda *_: iter([program]))
 
-    for project_id, path in (
-        ("MMRF-Impact-Study", "/programs/MMRF/projects/Impact-Study"),
-        ("MMRF-COMMPASS", "/programs/MMRF/projects/COMMPASS"),
-    ):
-        assert index_builder._auth_resource_path(mock.Mock(project_id=project_id)) == path
+def test__denormalize_case__tags_the_case_and_its_files_with_the_project_resource() -> None:
+    index_builder = DummyIndexBuilder(mock.MagicMock(), mock.MagicMock())
+    case_tree = {"project": {"code": "Impact-Study", "program": {"name": "MMRF"}}}
+    index_builder._get_case_tree = mock.Mock(return_value=(case_tree, {}, set()))
+    index_builder._get_case_files = mock.Mock(return_value=set())
+    index_builder._get_case_summary = mock.Mock(return_value={"file_count": 1})
+    index_builder._reconstruct_biospecimen_paths = mock.Mock()
+    index_builder._get_case_file_docs = mock.Mock(return_value=[{"file_id": "f1"}])
+    index_builder._validate_case = mock.Mock()
+
+    with mock.patch.object(builder, "_restructure_follow_up_data"):
+        case, files, _ = index_builder._denormalize_case(mock.Mock())
+
+    path = "/programs/MMRF/projects/Impact-Study"
+    assert case["auth_resource_path"] == path
+    assert [f["auth_resource_path"] for f in files] == [path]
+    # the case mapping's nested files don't declare it
+    assert case["files"] == [{"file_id": "f1"}]

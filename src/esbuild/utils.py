@@ -76,10 +76,6 @@ class ReadOnlyIndexClient(IndexClient):
         kwargs.setdefault("auth", self.auth)
         return super()._get(*path, **kwargs)
 
-    def _post(self, *path, **kwargs):
-        kwargs.setdefault("auth", self.auth)
-        return super()._post(*path, **kwargs)
-
 
 def get_default_index_client():
     username = os.getenv("INDEXD_USERNAME")
