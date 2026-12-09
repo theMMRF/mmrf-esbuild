@@ -128,6 +128,14 @@ def _is_edge_cached(edge: type[psqlgraph.Edge]) -> bool:
     return True
 
 
+def _project_resource_path(program_name: str, project_code: str) -> str:
+    """The project's Arborist resource, as Gen3 uses in authz.
+
+    Guppy filters rows on it, so users only see projects they may read.
+    """
+    return f"/programs/{program_name}/projects/{project_code}"
+
+
 class GraphIndexBuilder:
     """Build graph index from gdc psqlgraph.
 
@@ -324,6 +332,7 @@ class GraphIndexBuilder:
         self.popular_nodes = {}
         self.cases = None
         self.projects: Iterable[Node] | None = None
+        self._project_resource_paths: dict[str, str] | None = None
         self.relevant_nodes: dict[Node, set[Node]] = None
         self.annotations = None
         self.annotation_entities: dict[Node, dict[uuid.UUID, dict]] = None
@@ -650,6 +659,7 @@ class GraphIndexBuilder:
 
         # Get the case's project
         self._patch_project(case["project"])
+        case["auth_resource_path"] = self._auth_resource_path(node)
 
         # Denormalize the cases files
         returned_files = self._get_case_file_docs(node, ptree, files)
@@ -657,7 +667,11 @@ class GraphIndexBuilder:
         # Add files to cases
         # Do not add cases, annotations and associated entities to case.files
         case["files"] = [
-            {k: f[k] for k in f if k not in ["cases", "annotations", "associated_entities"]}
+            {
+                k: f[k]
+                for k in f
+                if k not in ["cases", "annotations", "associated_entities", "auth_resource_path"]
+            }
             for f in deepcopy(returned_files)
         ]
 
@@ -827,6 +841,19 @@ class GraphIndexBuilder:
 
         return project_doc
 
+    def _auth_resource_path(self, node: Node) -> str:
+        """The Arborist resource of the node's project (see _project_resource_path)."""
+        if self._project_resource_paths is None:
+            self._cache_projects()
+            self._project_resource_paths = {}
+            for project in self.projects:
+                program = next(self._neighbors_labeled(project, "program"))
+                project_id = f"{program.name}-{project.code}"
+                self._project_resource_paths[project_id] = _project_resource_path(
+                    program.name, project.code
+                )
+        return self._project_resource_paths[node.project_id]
+
     ###################################################################
     #                       File denormalization
     ###################################################################
@@ -857,6 +884,7 @@ class GraphIndexBuilder:
         self._add_annotations(node, relevant, doc)
         self._add_acl(node, doc)
         self._add_file_data_format(node, doc)
+        doc["auth_resource_path"] = self._auth_resource_path(node)
 
         return doc
 
@@ -1400,6 +1428,7 @@ class GraphIndexBuilder:
 
         # project_id <- program.name-project.code
         self._patch_project(doc)
+        doc["auth_resource_path"] = _project_resource_path(program.name, p.code)
 
         log.info("Finding cases")
         cases = list(self._neighbors_labeled(p, "case"))

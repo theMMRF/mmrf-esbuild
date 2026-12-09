@@ -365,3 +365,17 @@ def test__denormalize_annotations__annotated_workflow_without_linked_case() -> N
     assert result_doc["case_submitter_id"] is None
     assert result_doc["annotation_id"] == "a-0"
     assert result_doc["project"] is None
+
+
+def test__auth_resource_path__uses_the_project_arborist_path() -> None:
+    program = mock.Mock()
+    program.name = "MMRF"
+    projects = [mock.Mock(code="Impact-Study"), mock.Mock(code="COMMPASS")]
+    index_builder = DummyIndexBuilder(mock.MagicMock(), mock.MagicMock(), projects=projects)
+    index_builder._neighbors_labeled = mock.Mock(side_effect=lambda *_: iter([program]))
+
+    for project_id, path in (
+        ("MMRF-Impact-Study", "/programs/MMRF/projects/Impact-Study"),
+        ("MMRF-COMMPASS", "/programs/MMRF/projects/COMMPASS"),
+    ):
+        assert index_builder._auth_resource_path(mock.Mock(project_id=project_id)) == path
