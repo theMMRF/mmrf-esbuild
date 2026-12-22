@@ -29,6 +29,8 @@ ES_REQUEST_TIMEOUT
 
 #Indexd
 INDEXD_HOST
+INDEXD_USERNAME, INDEXD_PASSWORD (optional; used to read records IndexD hides
+from anonymous callers)
 
 """
 

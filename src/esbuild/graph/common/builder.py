@@ -128,6 +128,14 @@ def _is_edge_cached(edge: type[psqlgraph.Edge]) -> bool:
     return True
 
 
+def _project_resource_path(program_name: str, project_code: str) -> str:
+    """The project's Arborist resource, as Gen3 uses in authz.
+
+    Guppy filters rows on it, so users only see projects they may read.
+    """
+    return f"/programs/{program_name}/projects/{project_code}"
+
+
 class GraphIndexBuilder:
     """Build graph index from gdc psqlgraph.
 
@@ -649,15 +657,25 @@ class GraphIndexBuilder:
         _restructure_follow_up_data(case)
 
         # Get the case's project
+        resource_path = _project_resource_path(
+            case["project"]["program"]["name"], case["project"]["code"]
+        )
         self._patch_project(case["project"])
+        case["auth_resource_path"] = resource_path
 
         # Denormalize the cases files
         returned_files = self._get_case_file_docs(node, ptree, files)
+        for file_doc in returned_files:
+            file_doc["auth_resource_path"] = resource_path
 
         # Add files to cases
         # Do not add cases, annotations and associated entities to case.files
         case["files"] = [
-            {k: f[k] for k in f if k not in ["cases", "annotations", "associated_entities"]}
+            {
+                k: f[k]
+                for k in f
+                if k not in ["cases", "annotations", "associated_entities", "auth_resource_path"]
+            }
             for f in deepcopy(returned_files)
         ]
 
@@ -1400,6 +1418,7 @@ class GraphIndexBuilder:
 
         # project_id <- program.name-project.code
         self._patch_project(doc)
+        doc["auth_resource_path"] = _project_resource_path(program.name, p.code)
 
         log.info("Finding cases")
         cases = list(self._neighbors_labeled(p, "case"))
@@ -1654,7 +1673,9 @@ class GraphIndexBuilder:
                 project = projects.get(annotation.project_id)
                 if project:
                     doc["project"] = {
-                        key: val for key, val in project.items() if key not in ["summary"]
+                        key: val
+                        for key, val in project.items()
+                        if key not in ["summary", "auth_resource_path"]
                     }
 
                 # Handle case info

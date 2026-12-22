@@ -65,10 +65,24 @@ def get_default_pg_driver():
     )
 
 
+class ReadOnlyIndexClient(IndexClient):
+    """
+    IndexClient that sends the configured credentials on reads. IndexD can
+    hide records from anonymous readers, and the build must still see every
+    record. ES Build only reads from IndexD.
+    """
+
+    def _get(self, *path, **kwargs):
+        kwargs.setdefault("auth", self.auth)
+        return super()._get(*path, **kwargs)
+
+
 def get_default_index_client():
-    return IndexClient(
+    username = os.getenv("INDEXD_USERNAME")
+    password = os.getenv("INDEXD_PASSWORD")
+    return ReadOnlyIndexClient(
         baseurl=os.getenv("INDEXD_HOST"),
-        auth=(None, None),  # Safe guard from potential updates
+        auth=(username, password) if username and password else None,
     )
 
 
