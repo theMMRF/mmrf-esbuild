@@ -251,6 +251,7 @@ class GraphIndexBuilder:
 
     """
 
+    FILTERED_FILE_STATUSES = frozenset(("ignore", "error"))
     data_file_categories: ClassVar[list[str]] = ["data_file", "metadata_file"]
     data_file_indexd_fields: ClassVar[list[str]] = [
         "acl",
@@ -317,8 +318,12 @@ class GraphIndexBuilder:
         self.file_metadata = {}  # Cache of file metadata from indexd
         self.skipped_nodes = {}  # Cache of skipped nodes and reason for skipping
 
-        # Versioned files that haven't been released yet
-        self.versioned_files = kwargs.pop("versioned_files", {})
+        # The collector calls the released IndexD DID file_id. Use it as object_id
+        # too, so the access check and the emitted document refer to the same version.
+        self.versioned_files = {
+            key: {**pin, "object_id": pin["file_id"]} if pin.get("file_id") else pin
+            for key, pin in kwargs.pop("versioned_files", {}).items()
+        }
 
         self.allowed_gencode_versions = kwargs.pop(
             "allowed_gencode_versions", AVAILABLE_GENCODE_VERSIONS
@@ -663,12 +668,24 @@ class GraphIndexBuilder:
         """Walk graph naturally for tree of node objects."""
         return {node: self._create_tree(node, mappings.CASE_TREE, {})}
 
-    def _file_restriction(self, node: Node) -> str | None:
-        record = self.file_metadata.get(node.node_id)
-        if record is None:
+    def _file_record(self, node: Node) -> dict:
+        if node.node_id not in self.file_metadata:
             self._add_file_metadata_from_indexd(node)
-            record = self.file_metadata.get(node.node_id)
-        return _restricted_path(record or {})
+            if node.node_id in self.versioned_files:
+                # Keep the pinned properties, fetching the record only for access checks.
+                record = self._get_indexd_record(node.object_id)
+                self.file_metadata[node.node_id] = record.to_json() if record else {}
+        return self.file_metadata[node.node_id]
+
+    def _file_restriction(self, node: Node) -> str | None:
+        return _restricted_path(self._file_record(node))
+
+    def _can_embed_file(self, node: Node, parent_path: str | None = None) -> bool:
+        # Summaries and nested references must omit the same skipped files as cases.
+        record = self._file_record(node)
+        if not self.FILTERED_FILE_STATUSES.isdisjoint(record):
+            return False
+        return _restricted_path(record) in (None, parent_path)
 
     def _denormalize_case(self, node: Node) -> tuple[dict, list[dict], list]:
         """Get the entire case document for a case node.
@@ -1196,8 +1213,7 @@ class GraphIndexBuilder:
         log.debug(f"Found index files for {node}: {index_files}")
 
         for index_file in index_files:
-            restriction = self._file_restriction(index_file)
-            if restriction and restriction != self._file_restriction(node):
+            if not self._can_embed_file(index_file, self._file_restriction(node)):
                 continue
             index_file_doc = self._get_base_doc(index_file)
             index_file_doc["data_format"] = self._get_data_format(index_file)
@@ -1239,8 +1255,7 @@ class GraphIndexBuilder:
             # Add file metadata fields from indexd
             related_file = self._add_file_metadata_from_indexd(related_file)
 
-            restriction = self._file_restriction(related_file)
-            if restriction and restriction != self._file_restriction(node):
+            if not self._can_embed_file(related_file, self._file_restriction(node)):
                 continue
             rf_doc = self._get_base_doc(related_file, include_id=False)
             rf_doc["file_id"] = rf_doc.get("file_id") or related_file.node_id
@@ -1491,9 +1506,7 @@ class GraphIndexBuilder:
         files = {f for f in files if not validators.is_node_hidden(f)}
         files = self._remove_unavailable_files(files)
 
-        files = {
-            f for f in files if self._file_restriction(f) in (None, doc["auth_resource_path"])
-        }
+        files = {f for f in files if self._can_embed_file(f, doc["auth_resource_path"])}
         log.info(f"Got {len(files)} files from {len(case_files)} cases")
 
         # Get experimental strategies

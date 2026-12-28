@@ -148,6 +148,28 @@ def test__add_file_metadata_from_indexd__reuses_node_id_cache() -> None:
     assert index_builder.file_metadata["graph-node-id"] == indexd_record.to_json.return_value
 
 
+def test_pinned_file_uses_released_indexd_grants_without_replacing_properties() -> None:
+    pin = {"file_id": "released", "file_name": "pinned.txt"}
+    b = DummyIndexBuilder(mock.Mock(), mock.Mock(), versioned_files={"node": pin})
+    node = mock.Mock(node_id="node", object_id="current", label="file")
+    node._props = {"object_id": "current"}
+    node.__pg_properties__ = {"object_id"}
+    node._dictionary = {"category": "data_file"}
+    path = "/programs/MMRF/projects/germline"
+    b.indexd.get.return_value.to_json.return_value = {"authz": [path], "file_name": "new.txt"}
+
+    b._add_file_metadata_from_indexd(node)
+    assert b._file_restriction(node) == path
+    assert not b._can_embed_file(node)
+    doc = b._get_base_doc(node)
+    files = {}
+    b._upsert_file_into_dict(files, doc)
+    assert list(files) == ["released"]
+    assert doc["file_id"] == doc["object_id"] == node.object_id == "released"
+    b.indexd.get.assert_called_once_with("released")
+    assert node.file_name == "pinned.txt"
+
+
 def test__remove_unavailable_files__matches_only_placeholder_suffix() -> None:
     index_builder = DummyIndexBuilder(mock.MagicMock(), mock.MagicMock())
     available = mock.Mock(file_name="MMRF_1462_4_BM_CD138pos_T2_TSMRU.txt")
@@ -206,7 +228,10 @@ def test__denormalize_project__excludes_unavailable_files_from_summary() -> None
         )
     )
     index_builder._neighbors_labeled = mock.Mock(side_effect=get_neighbors)
-    index_builder._walk_paths = mock.Mock(return_value={available, unavailable})
+    missing, ignored = mock.Mock(), mock.Mock()
+    index_builder.file_metadata[missing.node_id] = {"error": "no indexd record"}
+    index_builder.file_metadata[ignored.node_id] = {"ignore": "wrong gencode_version"}
+    index_builder._walk_paths = mock.Mock(return_value={available, unavailable, missing, ignored})
     index_builder._remove_bam_index_files = mock.Mock(side_effect=set)
     index_builder._patch_project = mock.Mock()
     index_builder.file_metadata[available.node_id] = {"authz": ["/open"]}
