@@ -16,7 +16,7 @@ from elasticsearch import Elasticsearch
 from gdc_ng_models.models.submission import TransactionSnapshot
 from gdcdatamodel2 import models
 from gdcmodels import esutils
-from indexclient.client import IndexClient
+from indexclient.client import Document, IndexClient
 from psqlgraph import PsqlGraphDriver
 from queueclient import DepotQueueClient, RabbitMQClient
 from requests import HTTPError
@@ -65,16 +65,35 @@ def get_default_pg_driver():
     )
 
 
+class _FileDocument(Document):
+    """NCI's Document only loads fields with matching attributes."""
+
+    @property
+    def authz(self) -> list[str] | None:
+        return self._doc.get("authz")
+
+    @authz.setter
+    def authz(self, paths: list[str] | None) -> None:
+        # Preserve the original value so the builder can reject invalid grants.
+        self._doc["authz"] = paths
+
+
 class ReadOnlyIndexClient(IndexClient):
-    """
-    IndexClient that sends the configured credentials on reads. IndexD can
-    hide records from anonymous readers, and the build must still see every
-    record. ES Build only reads from IndexD.
-    """
+    """Authenticate reads so ESBuild sees records hidden from anonymous users."""
 
     def _get(self, *path, **kwargs):
         kwargs.setdefault("auth", self.auth)
         return super()._get(*path, **kwargs)
+
+    def get(self, did: str) -> Document | None:
+        """Preserve file grants and return None only for a missing record."""
+        try:
+            response = self._get("index", did)
+        except HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                return None
+            raise
+        return _FileDocument(self, did, json=response.json())
 
 
 def get_default_index_client():
