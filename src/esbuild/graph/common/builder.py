@@ -136,6 +136,35 @@ def _project_resource_path(program_name: str, project_code: str) -> str:
     return f"/programs/{program_name}/projects/{project_code}"
 
 
+# These IndexD resources have narrower grants than the shared CoMMpass case.
+FILE_RESOURCES = frozenset(
+    _project_resource_path("MMRF", code)
+    for code in ("commpass-raw", "commpass-raw-submitter", "commpass-methylation", "germline")
+)
+EMBARGOED_PROJECTS = frozenset(
+    _project_resource_path("MMRF", code)
+    for code in ("Impact-Study", "Precision-Prevention-Study", "Sinai-Smoldering")
+)
+
+
+def _restricted_path(record: dict) -> str | None:
+    """A Guppy terms filter can represent one grant, not an AND across grants."""
+    paths = record.get("authz")
+    if not isinstance(paths, list) or not paths or any(
+        not isinstance(path, str) or not path.startswith("/") or path != path.strip()
+        for path in paths
+    ):
+        raise ValueError("Missing or invalid IndexD authz for indexed file")
+    normalized = {path.rstrip("/") for path in paths}
+    for path in normalized:
+        root = path.split("/", 5)
+        if "/".join(root[:5]) in FILE_RESOURCES | EMBARGOED_PROJECTS:
+            if len(normalized) != 1:
+                raise ValueError("Cannot represent multiple restricted IndexD grants in Guppy")
+            return path
+    return None
+
+
 class GraphIndexBuilder:
     """Build graph index from gdc psqlgraph.
 
@@ -222,6 +251,7 @@ class GraphIndexBuilder:
 
     """
 
+    FILTERED_FILE_STATUSES = frozenset(("ignore", "error"))
     data_file_categories: ClassVar[list[str]] = ["data_file", "metadata_file"]
     data_file_indexd_fields: ClassVar[list[str]] = [
         "acl",
@@ -288,8 +318,12 @@ class GraphIndexBuilder:
         self.file_metadata = {}  # Cache of file metadata from indexd
         self.skipped_nodes = {}  # Cache of skipped nodes and reason for skipping
 
-        # Versioned files that haven't been released yet
-        self.versioned_files = kwargs.pop("versioned_files", {})
+        # The collector calls the released IndexD DID file_id. Use it as object_id
+        # too, so the access check and the emitted document refer to the same version.
+        self.versioned_files = {
+            key: {**pin, "object_id": pin["file_id"]} if pin.get("file_id") else pin
+            for key, pin in kwargs.pop("versioned_files", {}).items()
+        }
 
         self.allowed_gencode_versions = kwargs.pop(
             "allowed_gencode_versions", AVAILABLE_GENCODE_VERSIONS
@@ -634,6 +668,25 @@ class GraphIndexBuilder:
         """Walk graph naturally for tree of node objects."""
         return {node: self._create_tree(node, mappings.CASE_TREE, {})}
 
+    def _file_record(self, node: Node) -> dict:
+        if node.node_id not in self.file_metadata:
+            self._add_file_metadata_from_indexd(node)
+            if node.node_id in self.versioned_files:
+                # Keep the pinned properties, fetching the record only for access checks.
+                record = self._get_indexd_record(node.object_id)
+                self.file_metadata[node.node_id] = record.to_json() if record else {}
+        return self.file_metadata[node.node_id]
+
+    def _file_restriction(self, node: Node) -> str | None:
+        return _restricted_path(self._file_record(node))
+
+    def _can_embed_file(self, node: Node, parent_path: str | None = None) -> bool:
+        # Summaries and nested references must omit the same skipped files as cases.
+        record = self._file_record(node)
+        if not self.FILTERED_FILE_STATUSES.isdisjoint(record):
+            return False
+        return _restricted_path(record) in (None, parent_path)
+
     def _denormalize_case(self, node: Node) -> tuple[dict, list[dict], list]:
         """Get the entire case document for a case node.
 
@@ -649,9 +702,6 @@ class GraphIndexBuilder:
         # Get the file nodes related to the case
         files = self._get_case_files(node)
 
-        # Create case summary
-        case["summary"] = self._get_case_summary(node, files)
-
         # Take any out of place nodes and put then in correct place in tree
         self._reconstruct_biospecimen_paths(case)
         _restructure_follow_up_data(case)
@@ -664,9 +714,22 @@ class GraphIndexBuilder:
         case["auth_resource_path"] = resource_path
 
         # Denormalize the cases files
-        returned_files = self._get_case_file_docs(node, ptree, files)
-        for file_doc in returned_files:
-            file_doc["auth_resource_path"] = resource_path
+        # Nested copies have no separate access check. Only include files
+        # visible to everyone who can read this case, including in its counts.
+        shared = set()
+        returned_files = []
+        for file_node in files:
+            path = self._file_restriction(file_node) or resource_path
+            if path != resource_path and (
+                resource_path in EMBARGOED_PROJECTS or path in EMBARGOED_PROJECTS
+            ):
+                raise ValueError("IndexD resource conflicts with the embargoed project")
+            if path == resource_path:
+                shared.add(file_node)
+            file_doc = self._denormalize_file(file_node, ptree)
+            file_doc["auth_resource_path"] = path
+            returned_files.append(file_doc)
+        case["summary"] = self._get_case_summary(node, shared)
 
         # Add files to cases
         # Do not add cases, annotations and associated entities to case.files
@@ -677,6 +740,7 @@ class GraphIndexBuilder:
                 if k not in ["cases", "annotations", "associated_entities", "auth_resource_path"]
             }
             for f in deepcopy(returned_files)
+            if f["auth_resource_path"] == resource_path
         ]
 
         # Do not include input_files in case.files.analysis (TT-928)
@@ -687,10 +751,6 @@ class GraphIndexBuilder:
         self._validate_case(node, case)
 
         return case, returned_files, []
-
-    def _get_case_file_docs(self, node: Node, ptree: PTree, files: set[Node]) -> list[dict]:
-        """Given a list of files, return a list of file docs."""
-        return [self._denormalize_file(file_, ptree) for file_ in files]
 
     def _get_exp_strategies(self, files):
         """Get files experimental strategies.
@@ -1153,6 +1213,8 @@ class GraphIndexBuilder:
         log.debug(f"Found index files for {node}: {index_files}")
 
         for index_file in index_files:
+            if not self._can_embed_file(index_file, self._file_restriction(node)):
+                continue
             index_file_doc = self._get_base_doc(index_file)
             index_file_doc["data_format"] = self._get_data_format(index_file)
 
@@ -1193,6 +1255,8 @@ class GraphIndexBuilder:
             # Add file metadata fields from indexd
             related_file = self._add_file_metadata_from_indexd(related_file)
 
+            if not self._can_embed_file(related_file, self._file_restriction(node)):
+                continue
             rf_doc = self._get_base_doc(related_file, include_id=False)
             rf_doc["file_id"] = rf_doc.get("file_id") or related_file.node_id
 
@@ -1395,6 +1459,8 @@ class GraphIndexBuilder:
         if did not in files:
             files[did] = file_doc
         else:
+            if files[did]["auth_resource_path"] != file_doc["auth_resource_path"]:
+                raise ValueError("Cannot merge file rows with different visibility")
             # If file in dict already, merge cases
             existing_ids = {c["case_id"] for c in files[did]["cases"]}
             for case in file_doc["cases"]:
@@ -1440,6 +1506,7 @@ class GraphIndexBuilder:
         files = {f for f in files if not validators.is_node_hidden(f)}
         files = self._remove_unavailable_files(files)
 
+        files = {f for f in files if self._can_embed_file(f, doc["auth_resource_path"])}
         log.info(f"Got {len(files)} files from {len(case_files)} cases")
 
         # Get experimental strategies

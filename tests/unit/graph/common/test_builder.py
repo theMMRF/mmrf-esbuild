@@ -148,6 +148,28 @@ def test__add_file_metadata_from_indexd__reuses_node_id_cache() -> None:
     assert index_builder.file_metadata["graph-node-id"] == indexd_record.to_json.return_value
 
 
+def test_pinned_file_uses_released_indexd_grants_without_replacing_properties() -> None:
+    pin = {"file_id": "released", "file_name": "pinned.txt"}
+    b = DummyIndexBuilder(mock.Mock(), mock.Mock(), versioned_files={"node": pin})
+    node = mock.Mock(node_id="node", object_id="current", label="file")
+    node._props = {"object_id": "current"}
+    node.__pg_properties__ = {"object_id"}
+    node._dictionary = {"category": "data_file"}
+    path = "/programs/MMRF/projects/germline"
+    b.indexd.get.return_value.to_json.return_value = {"authz": [path], "file_name": "new.txt"}
+
+    b._add_file_metadata_from_indexd(node)
+    assert b._file_restriction(node) == path
+    assert not b._can_embed_file(node)
+    doc = b._get_base_doc(node)
+    files = {}
+    b._upsert_file_into_dict(files, doc)
+    assert list(files) == ["released"]
+    assert doc["file_id"] == doc["object_id"] == node.object_id == "released"
+    b.indexd.get.assert_called_once_with("released")
+    assert node.file_name == "pinned.txt"
+
+
 def test__remove_unavailable_files__matches_only_placeholder_suffix() -> None:
     index_builder = DummyIndexBuilder(mock.MagicMock(), mock.MagicMock())
     available = mock.Mock(file_name="MMRF_1462_4_BM_CD138pos_T2_TSMRU.txt")
@@ -206,9 +228,13 @@ def test__denormalize_project__excludes_unavailable_files_from_summary() -> None
         )
     )
     index_builder._neighbors_labeled = mock.Mock(side_effect=get_neighbors)
-    index_builder._walk_paths = mock.Mock(return_value={available, unavailable})
+    missing, ignored = mock.Mock(), mock.Mock()
+    index_builder.file_metadata[missing.node_id] = {"error": "no indexd record"}
+    index_builder.file_metadata[ignored.node_id] = {"ignore": "wrong gencode_version"}
+    index_builder._walk_paths = mock.Mock(return_value={available, unavailable, missing, ignored})
     index_builder._remove_bam_index_files = mock.Mock(side_effect=set)
     index_builder._patch_project = mock.Mock()
+    index_builder.file_metadata[available.node_id] = {"authz": ["/open"]}
     index_builder.experimental_strategies = {"RNA-Seq": {available, unavailable}}
     index_builder.data_categories = {"Transcriptome Profiling": {available, unavailable}}
 
@@ -372,10 +398,12 @@ def test__denormalize_case__tags_the_case_and_its_files_with_the_project_resourc
     index_builder = DummyIndexBuilder(mock.MagicMock(), mock.MagicMock())
     case_tree = {"project": {"code": "Impact-Study", "program": {"name": "MMRF"}}}
     index_builder._get_case_tree = mock.Mock(return_value=(case_tree, {}, set()))
-    index_builder._get_case_files = mock.Mock(return_value=set())
+    file = mock.Mock(node_id="f1")
+    index_builder.file_metadata[file.node_id] = {"authz": ["/programs/MMRF/projects/Impact-Study"]}
+    index_builder._get_case_files = mock.Mock(return_value={file})
     index_builder._get_case_summary = mock.Mock(return_value={"file_count": 1})
     index_builder._reconstruct_biospecimen_paths = mock.Mock()
-    index_builder._get_case_file_docs = mock.Mock(return_value=[{"file_id": "f1"}])
+    index_builder._denormalize_file = mock.Mock(return_value={"file_id": "f1"})
     index_builder._validate_case = mock.Mock()
 
     with mock.patch.object(builder, "_restructure_follow_up_data"):
@@ -386,3 +414,41 @@ def test__denormalize_case__tags_the_case_and_its_files_with_the_project_resourc
     assert [f["auth_resource_path"] for f in files] == [path]
     # the case mapping's nested files don't declare it
     assert case["files"] == [{"file_id": "f1"}]
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    ["commpass-raw/wgs", "commpass-raw/wes", "commpass-raw/rna-seq",
+     "commpass-methylation", "commpass-methylation/processed", "germline"],
+)
+def test_restricted_file_is_searchable_separately_but_not_embedded(suffix: str) -> None:
+    b = DummyIndexBuilder(mock.MagicMock(), mock.MagicMock())
+    regular = mock.MagicMock(node_id="public")
+    regular.__getitem__.return_value = 15
+    restricted = mock.MagicMock(node_id="restricted")
+    root = "/programs/MMRF/projects/"
+    b.file_metadata = {
+        "public": {"authz": [root + "commpass-processed"]},
+        "restricted": {"authz": [root + suffix]},
+    }
+    tree = {"project": {"code": "COMMPASS-IA24", "program": {"name": "MMRF"}}}
+    b._get_case_tree = mock.Mock(return_value=(tree, {}, set()))
+    b._get_case_files = mock.Mock(return_value={regular, restricted})
+    b._denormalize_file = mock.Mock(side_effect=lambda f, t: {"file_id": f.node_id})
+    b._validate_case = mock.Mock()
+    with mock.patch.object(builder, "_restructure_follow_up_data"):
+        case, files, _ = b._denormalize_case(mock.Mock())
+    assert case["auth_resource_path"] == root + "COMMPASS-IA24"
+    assert case["files"] == [{"file_id": "public"}]
+    assert case["summary"]["file_count"] == 1
+    assert case["summary"]["file_size"] == 15
+    assert {f["file_id"]: f["auth_resource_path"] for f in files} == {
+        "public": case["auth_resource_path"],
+        "restricted": root + suffix,
+    }
+
+
+@pytest.mark.parametrize("paths", [None, [], ["/open", "/programs/MMRF/projects/germline"]])
+def test_incomplete_or_ambiguous_grants_stop_the_build(paths):
+    with pytest.raises(ValueError):
+        builder._restricted_path({"authz": paths})

@@ -28,7 +28,6 @@ from indexclient import client
 from esbuild.graph.common import builder, path_tools, validators
 
 log = logging.getLogger(__name__)
-FILTERED_FILE_STATUSES = frozenset(("ignore", "error"))
 FILE_NODES = frozenset(
     {
         models.AggregatedSomaticMutation,
@@ -214,7 +213,7 @@ class ActiveGraphIndexBuilder(builder.GraphIndexBuilder):
         def file_filter(file) -> bool:
             metadata = self.file_metadata.get(file.node_id, {})
 
-            return not FILTERED_FILE_STATUSES.intersection(metadata)
+            return self.FILTERED_FILE_STATUSES.isdisjoint(metadata)
 
         unfiltered_files = super()._get_case_files(node)
         return set(filter(file_filter, unfiltered_files))
@@ -271,7 +270,7 @@ class ActiveGraphIndexBuilder(builder.GraphIndexBuilder):
         input_files = [
             f
             for f in self._get_parent_with_category(node, "data_file")
-            if not validators.is_node_hidden(f)
+            if not validators.is_node_hidden(f) and self._can_embed_file(f)
         ]
         input_file_docs = [self._get_simple_file_doc(f) for f in input_files]
 
@@ -283,7 +282,7 @@ class ActiveGraphIndexBuilder(builder.GraphIndexBuilder):
         output_files = [
             f
             for f in self._get_child_with_category(node, "data_file")
-            if not validators.is_node_hidden(f)
+            if not validators.is_node_hidden(f) and self._can_embed_file(f)
         ]
         output_file_docs = [self._get_simple_file_doc(f) for f in output_files]
 
