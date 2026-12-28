@@ -271,7 +271,7 @@ class ActiveGraphIndexBuilder(builder.GraphIndexBuilder):
         input_files = [
             f
             for f in self._get_parent_with_category(node, "data_file")
-            if not validators.is_node_hidden(f)
+            if not validators.is_node_hidden(f) and not self._file_restriction(f)
         ]
         input_file_docs = [self._get_simple_file_doc(f) for f in input_files]
 
@@ -283,7 +283,7 @@ class ActiveGraphIndexBuilder(builder.GraphIndexBuilder):
         output_files = [
             f
             for f in self._get_child_with_category(node, "data_file")
-            if not validators.is_node_hidden(f)
+            if not validators.is_node_hidden(f) and not self._file_restriction(f)
         ]
         output_file_docs = [self._get_simple_file_doc(f) for f in output_files]
 
